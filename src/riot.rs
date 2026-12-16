@@ -23,6 +23,29 @@ pub enum Progress<'a> {
     User(&'a str),
 }
 
+/// Whether League can start, from the Riot Client's patcher.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PatchState {
+    Ready,
+    /// League or something it needs (Vanguard) is being updated.
+    Updating,
+    /// Needs an update that isn't running (yet).
+    OutOfDate,
+    RestartRequired,
+}
+
+/// Reads an answer of `/patch-proxy/v2/patch-states/…`. None for states that say nothing about
+/// an update (e.g. not installed).
+pub fn patch_state(v: &serde_json::Value) -> Option<PatchState> {
+    match v["state"].as_str()? {
+        "UpToDate" => Some(PatchState::Ready),
+        "OutOfDate" => Some(PatchState::OutOfDate),
+        "RestartRequired" => Some(PatchState::RestartRequired),
+        "Updating" | "DependencyUpdate" | "CheckingForUpdate" | "CheckingForUpdates" => Some(PatchState::Updating),
+        _ => None,
+    }
+}
+
 /// What the Riot Client's login state (`/rso-authenticator/v1/authentication`) says after
 /// Sign in was pressed.
 #[derive(Debug, PartialEq)]
@@ -73,6 +96,19 @@ pub fn failure_message(code: &str, retry_after: Option<u64>) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn patch_states() {
+        // As the Riot Client answers when Play is available.
+        let v = json!({"error": null, "launchable": true, "previousState": "CheckingForUpdate", "state": "UpToDate"});
+        assert_eq!(patch_state(&v), Some(PatchState::Ready));
+        // Vanguard updating: League's own files are fine, but the client shows "Updating".
+        assert_eq!(patch_state(&json!({"state": "DependencyUpdate"})), Some(PatchState::Updating));
+        assert_eq!(patch_state(&json!({"state": "Updating"})), Some(PatchState::Updating));
+        assert_eq!(patch_state(&json!({"state": "OutOfDate"})), Some(PatchState::OutOfDate));
+        assert_eq!(patch_state(&json!({"state": "NotInstalled"})), None);
+        assert_eq!(patch_state(&json!({})), None);
+    }
 
     #[test]
     fn auth_states() {
@@ -164,7 +200,7 @@ pub use win::{close_riot_window, game_running, league_dir, login, running_now, s
 
 #[cfg(windows)]
 mod win {
-    use super::LoginRequest;
+    use super::{LoginRequest, PatchState};
     use anyhow::{Context, Result, bail};
     use enigo::{Button, Direction, Enigo, Key, Keyboard, Mouse};
     use std::{
@@ -351,61 +387,87 @@ mod win {
         // The client may still be setting up after the login; retry for a while.
         let mut start = Instant::now();
         let mut update_since: Option<Instant> = None;
-        let mut requested = false;
+        let mut last_request: Option<Instant> = None;
+        let mut accepted = false;
+        let mut last_state = None;
         loop {
             if running(&league) {
                 log.line("league running".into());
                 return Ok(());
             }
-            // While League updates, the client shows "Updating" instead of Play and ignores
-            // the start request: wait for the update, then ask again.
-            if let Some(state) = league_patch_state(&agent).filter(|s| s != "up_to_date") {
-                let since = *update_since.get_or_insert_with(|| {
-                    log.line(format!("league patch state {state:?}: waiting for the update"));
-                    status(super::Progress::Step("Waiting for the League update to finish…"));
-                    Instant::now()
-                });
+            let state = league_patch_state(&agent);
+            if state != last_state {
+                log.line(format!("league patch state: {state:?}"));
+                last_state = state;
+            }
+            if state == Some(PatchState::RestartRequired) {
+                bail!("Riot needs a Windows restart before League can start");
+            }
+            let updating = matches!(state, Some(PatchState::Updating | PatchState::OutOfDate));
+            if updating && update_since.is_none() {
+                status(super::Progress::Step("Waiting for the update to finish…"));
+                update_since = Some(Instant::now());
+                accepted = false;
+            }
+            if let Some(since) = update_since {
                 if !running(&["RiotClientServices.exe"]) {
                     log.line("riot client closed during the update".into());
                     return Ok(());
                 }
                 if since.elapsed() > Duration::from_secs(90 * 60) {
-                    bail!("The League update did not finish within 90 minutes");
+                    bail!("The update did not finish within 90 minutes");
                 }
-                sleep(Duration::from_secs(2));
-                continue;
             }
-            if update_since.take().is_some() {
-                log.line("league update done".into());
-                status(super::Progress::Step("Starting League…"));
-                start = Instant::now();
-                requested = false;
-            }
-            if !requested {
-                match client_post(&agent, "/product-launcher/v1/products/league_of_legends/patchlines/live") {
+            // Ask when nothing is updating. An outdated League that isn't being updated yet
+            // gets a request now and then too: that makes the client start the update.
+            let pause = match state {
+                Some(PatchState::Updating) => None,
+                Some(PatchState::OutOfDate) => Some(Duration::from_secs(15)),
+                _ if update_since.is_some() => Some(Duration::from_secs(3)),
+                _ => Some(Duration::ZERO),
+            };
+            let due = pause.is_some_and(|p| last_request.is_none_or(|t| t.elapsed() >= p));
+            if due && !accepted {
+                let r = client_post(&agent, "/product-launcher/v1/products/league_of_legends/patchlines/live");
+                log.line(format!("launch league: {:?}", r.as_ref().map_err(|e| format!("{e:#}"))));
+                last_request = Some(Instant::now());
+                match r {
                     Ok(code) if (200..300).contains(&code) => {
-                        log.line(format!("launch league: HTTP {code}"));
-                        // Keep watching for a moment: an update can still begin instead.
-                        requested = true;
+                        accepted = true;
+                        update_since = None;
+                        start = Instant::now();
+                        status(super::Progress::Step("Starting League…"));
                     }
-                    r => log.line(format!("launch league: {:?}", r.map_err(|e| format!("{e:#}")))),
+                    // Refused because League or Vanguard is updating; the state above can lag
+                    // behind this.
+                    Ok(423 | 424) if update_since.is_none() => {
+                        status(super::Progress::Step("Waiting for the update to finish…"));
+                        update_since = Some(Instant::now());
+                    }
+                    Ok(423 | 424) => {}
+                    // Any other answer once the update is over: back to the normal retries.
+                    _ if !updating && update_since.take().is_some() => {
+                        start = Instant::now();
+                        status(super::Progress::Step("Starting League…"));
+                    }
+                    _ => {}
                 }
             }
-            if start.elapsed() > Duration::from_secs(20) {
+            if update_since.is_none() && start.elapsed() > Duration::from_secs(20) {
                 // League often starts a bit later on its own, so this is no error: the status
                 // bar shows it once it runs.
                 log.line("league not running after 20s; done waiting".into());
                 return Ok(());
             }
-            sleep(Duration::from_millis(700));
+            sleep(Duration::from_millis(if update_since.is_some() { 1500 } else { 700 }));
         }
     }
 
-    /// The League install's patch state from the Riot Client: "up_to_date" when Play is
-    /// available; something else while it updates. None if the client doesn't say.
-    fn league_patch_state(agent: &ureq::Agent) -> Option<String> {
-        let (code, v) = client_get(agent, "/patch/v1/installs/league_of_legends.live/status").ok()?;
-        (code == 200).then(|| v["patch"]["state"].as_str().map(str::to_string)).flatten()
+    /// Whether League can start, from the Riot Client's patcher. This is what its Play button
+    /// shows, including Vanguard updates. None if the client doesn't say.
+    fn league_patch_state(agent: &ureq::Agent) -> Option<PatchState> {
+        let (code, v) = client_get(agent, "/patch-proxy/v2/patch-states/products/league_of_legends/patchlines/live").ok()?;
+        if code == 200 { super::patch_state(&v) } else { None }
     }
 
     /// After Sign in: waits for Riot's answer. A rejected login (wrong password, rate limit,
