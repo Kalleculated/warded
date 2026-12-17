@@ -1,6 +1,8 @@
-//! Logs into the Riot Client by restarting it on a clean login screen, then filling the
-//! login form through UI Automation (no focus needed; see uia.rs). Typing the credentials
-//! into the focused window is the fallback. Riot's local login API is captcha-protected.
+//! Logs into the Riot Client on a clean login screen: a running client is signed out, as its
+//! own Sign Out button does; if that fails or none runs, the client is restarted. The login
+//! form is then filled through UI Automation (no focus needed; see uia.rs). Typing the
+//! credentials into the focused window is the fallback. Riot's local login API is
+//! captcha-protected.
 
 #[cfg(not(windows))]
 use anyhow::Result;
@@ -358,6 +360,9 @@ mod win {
         "RiotClientCrashHandler.exe",
     ];
     const GAME_PROCESS: &str = "League of Legends.exe";
+    const LEAGUE_PROCESSES: &[&str] = &["LeagueClient.exe", "LeagueClientUx.exe", "LeagueClientUxRender.exe"];
+    /// The Riot Client's login session; DELETE is what its Sign Out button sends.
+    const SESSION_PATH: &str = "/player-session-lifecycle/v1/session";
 
     pub fn login(req: LoginRequest, status: impl Fn(super::Progress)) -> Result<()> {
         let mut log = Log::new();
@@ -365,6 +370,17 @@ mod win {
             status(super::Progress::Step(msg));
             log.line(msg.to_string());
         };
+
+        // A running Riot Client is signed out in place, which is faster than a restart.
+        if running(&["RiotClientServices.exe"]) {
+            match switch_in_place(&req, &mut log, &status) {
+                Ok(()) => {
+                    step(&mut log, "Waiting for Riot to accept the login…");
+                    return finish(&mut log, &status, req.launch);
+                }
+                Err(e) => log.line(format!("sign-out switch failed, restarting the client: {e:#}")),
+            }
+        }
 
         let mut targets: Vec<&str> = RIOT_PROCESSES.to_vec();
         if req.close_game {
@@ -464,6 +480,118 @@ mod win {
         finish(&mut log, &status, req.launch)
     }
 
+    /// Switches accounts without restarting the Riot Client: closes League, signs the client
+    /// out the way its own Sign Out button does, and fills in the login form it then shows.
+    /// Any error leaves the caller to fall back to closing and restarting everything.
+    fn switch_in_place(req: &LoginRequest, log: &mut Log, status: &dyn Fn(super::Progress)) -> Result<()> {
+        let step = |log: &mut Log, msg: &str| {
+            status(super::Progress::Step(msg));
+            log.line(msg.to_string());
+        };
+        log.line("Riot Client running: signing it out instead of restarting it".into());
+        let agent = crate::rank::agent(true);
+
+        // From the tray the client quits once it is signed out with no window and no game, so
+        // bring its window back first, the way its tray icon does.
+        if !riot_window_open() {
+            step(log, "Opening the Riot Client…");
+            let code = client_post(&agent, "/riot-client-lifecycle/v1/show").context("show window")?;
+            log.line(format!("no client window, show: HTTP {code}"));
+            if !(200..300).contains(&code) {
+                bail!("show window: HTTP {code}");
+            }
+            let start = Instant::now();
+            while !riot_window_open() {
+                if start.elapsed() > Duration::from_secs(15) {
+                    bail!("the Riot Client window did not open");
+                }
+                sleep(Duration::from_millis(250));
+            }
+            log.line(format!("client window open after {:.1}s", start.elapsed().as_secs_f32()));
+        }
+
+        let mut league: Vec<&str> = LEAGUE_PROCESSES.to_vec();
+        if req.close_game {
+            league.push(GAME_PROCESS);
+        }
+        if running(&league) {
+            step(log, "Closing League…");
+            kill(&league);
+            let start = Instant::now();
+            while running(&league) && start.elapsed() < Duration::from_secs(20) {
+                sleep(Duration::from_millis(250));
+            }
+            if running(&league) {
+                bail!("League did not close");
+            }
+            log.line(format!("League closed after {:.1}s", start.elapsed().as_secs_f32()));
+            sleep(Duration::from_millis(500));
+        }
+
+        // A client that is starting, hung or shutting down has no usable session API.
+        match client_get(&agent, SESSION_PATH) {
+            Ok((200, _)) => {}
+            Ok((code, _)) => bail!("session API: HTTP {code}"),
+            Err(e) => return Err(e.context("session API")),
+        }
+
+        step(log, "Signing out of the Riot Client…");
+        match client_delete(&agent, SESSION_PATH) {
+            Ok(code) if (200..300).contains(&code) => log.line(format!("sign out: HTTP {code}")),
+            Ok(code) => bail!("sign out: HTTP {code}"),
+            // The client answers this request with a status line ureq rejects; the request
+            // itself went through, so let the check below decide.
+            Err(e) if format!("{e:#}").contains("http parse fail") => log.line(format!("sign out sent, reply unreadable: {e:#}")),
+            Err(e) => return Err(e.context("sign out")),
+        }
+        // Signed out once the client's session has no player any more (it then waits for a
+        // login strategy). The old tokens can stay valid a while longer, so they don't count.
+        let start = Instant::now();
+        let mut last = String::new();
+        loop {
+            let (state, signed_out) = match client_get(&agent, SESSION_PATH) {
+                Ok((200, v)) => {
+                    let state = v["loginState"].as_str().unwrap_or("?").to_string();
+                    (state, v["puuid"].is_null())
+                }
+                Ok((code, _)) => (format!("HTTP {code}"), false),
+                Err(e) => (format!("{e:#}"), false),
+            };
+            let auth = match client_get(&agent, "/rso-auth/v1/authorization") {
+                Ok((code, _)) => code.to_string(),
+                Err(_) => "error".into(),
+            };
+            let shown = format!("session {state}, authorization HTTP {auth}");
+            if shown != last {
+                log.line(format!("{:.1}s: {shown}", start.elapsed().as_secs_f32()));
+                last = shown;
+            }
+            if signed_out {
+                break;
+            }
+            if !running(&["RiotClientServices.exe"]) {
+                bail!("the Riot Client quit after signing out");
+            }
+            if start.elapsed() > Duration::from_secs(15) {
+                bail!("still signed in 15s after signing out");
+            }
+            sleep(Duration::from_millis(250));
+        }
+        log.line(format!("signed out after {:.1}s", start.elapsed().as_secs_f32()));
+
+        step(log, "Signing in…");
+        match crate::uia::sign_in(
+            &|| find_riot_window().map(|h| h as _),
+            &req.username,
+            &req.password,
+            Duration::from_secs(20),
+            &mut |s| log.line(s),
+        ) {
+            crate::uia::Outcome::Submitted => Ok(()),
+            crate::uia::Outcome::NotSubmitted(e) => Err(e.context("login form")),
+        }
+    }
+
     /// Base URL and auth header of the Riot Client's local API (port and password from its
     /// lockfile, rewritten on each start).
     fn client_api() -> Result<(String, String)> {
@@ -486,6 +614,16 @@ mod win {
             .post(format!("{base}{path}"))
             .header("Authorization", &auth)
             .send_empty()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(resp.status().as_u16())
+    }
+
+    fn client_delete(agent: &ureq::Agent, path: &str) -> Result<u16> {
+        let (base, auth) = client_api()?;
+        let resp = agent
+            .delete(format!("{base}{path}"))
+            .header("Authorization", &auth)
+            .call()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(resp.status().as_u16())
     }
@@ -744,15 +882,25 @@ mod win {
         }
     }
 
+    /// The Riot Client's main windows, minimized ones included (the client minimizes itself
+    /// when League starts).
+    fn riot_windows() -> Vec<Win> {
+        all_windows()
+            .into_iter()
+            .map(info)
+            .filter(|w| w.visible && !w.cloaked && is_riot(w) && (unsafe { IsIconic(w.hwnd) } != 0 || (w.w > 300 && w.h > 300)))
+            .collect()
+    }
+
+    /// The Riot Client has a window, so it is not only in the tray.
+    fn riot_window_open() -> bool {
+        !riot_windows().is_empty()
+    }
+
     /// Closes the Riot Client's window; the client goes on running in the tray.
     /// False if no window was open.
     pub fn close_riot_window() -> bool {
-        let wins: Vec<Win> = all_windows()
-            .into_iter()
-            .map(info)
-            // The client minimizes itself when League starts: take its minimized window too.
-            .filter(|w| w.visible && !w.cloaked && is_riot(w) && (unsafe { IsIconic(w.hwnd) } != 0 || (w.w > 300 && w.h > 300)))
-            .collect();
+        let wins = riot_windows();
         for w in &wins {
             unsafe { PostMessageW(w.hwnd, WM_CLOSE, 0, 0) };
         }

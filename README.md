@@ -114,8 +114,10 @@ The binary is `target\release\warded.exe`.
 - Older installs kept accounts in `accounts.json` and each password in its own Credential Manager
   entry. Warded moves these into the vault on the first start after you set a master password.
 - Logging in works like this:
-  1. Warded closes all Riot and League processes and clears the saved "stay signed in" session.
-  2. It starts the Riot Client and waits for the login form.
+  1. If the Riot Client is running, Warded closes League and signs the client out (see account
+     switching below). Otherwise, or if that fails, it closes all Riot and League processes and
+     clears the saved "stay signed in" session.
+  2. It starts the Riot Client if needed and waits for the login form.
   3. It fills in the username and password through Windows UI Automation and presses Sign in.
      This doesn't need the Riot window to have focus, so you can keep working in another window.
      If UI Automation can't fill the form, Warded focuses the window and types the username, Tab,
@@ -147,8 +149,12 @@ The binary is `target\release\warded.exe`.
     finished loading (its local API reports the login done and play available). Closing it
     earlier breaks the League login. This frees memory, but the next login or game launch has
     to start the Riot Client again.
-- You can switch accounts while logged in. Warded closes the Riot Client and League first and
-  waits until they have exited. If a game is running, it asks before closing it.
+- You can switch accounts while logged in. If the Riot Client is running, Warded brings its
+  window back if it is in the tray, closes League and signs the Riot Client out, as its own
+  Sign Out button does, then fills in the login form it shows. This is faster than restarting
+  the client. If the sign-out fails or no login form appears, Warded falls back to closing the
+  Riot Client and League and starting the client again. If a game is running, it asks before
+  closing it.
 - The status bar shows at the bottom left whether the Riot Client is running and which Riot ID
   the League client is signed in to ("In game" while a game runs). Warded checks every 3 seconds;
   the Riot ID comes from the League client's local API.
