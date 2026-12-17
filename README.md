@@ -133,6 +133,8 @@ The binary is `target\release\warded.exe`.
   has worked. This covers the case where the client only opens the League page. If League or
   Vanguard is updating (the client shows "Updating" instead of Play), Warded waits until that is done
   and then starts League.
+- For a single login, the card's ⋯ menu has the other choice: "Log in without League" (or "Log in
+  and start League" when the setting is off). Shift+click on Play does the same.
 - **Close the Riot Client to its tray after login** (off by default): as soon as League starts,
   Warded closes the Riot Client's window. The client keeps running in its tray. Without "Start
   League after login" it closes the window right after the login.

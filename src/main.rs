@@ -320,7 +320,8 @@ struct App {
     /// The accounts deleted last, for a few seconds, so the delete can be undone.
     undo: Option<Undo>,
     /// A game is running: ask before closing it to switch to this account.
-    confirm_switch: Option<String>,
+    /// Account to switch to once the user agrees to close the game, and whether to start League.
+    confirm_switch: Option<(String, bool)>,
     reunlock: Option<Reunlock>,
     ranks: Arc<Mutex<RankShared>>,
     /// Riot Client and League state, kept current by a background thread.
@@ -681,7 +682,7 @@ impl App {
         if matches!(self.status(), Status::Busy(_)) {
             return;
         }
-        self.start_login(ctx, &id, false);
+        self.start_login(ctx, &id, false, self.settings.launch_league);
         if self.confirm_switch.is_some() {
             self.show_window(ctx);
         }
@@ -859,10 +860,11 @@ impl App {
 
     // ---------- accounts ----------
 
-    /// `close_game`: the user agreed to close a running game.
-    fn start_login(&mut self, ctx: &egui::Context, id: &str, close_game: bool) {
+    /// `close_game`: the user agreed to close a running game. `launch_league`: start League
+    /// after the login (the setting, or the other choice from the card menu).
+    fn start_login(&mut self, ctx: &egui::Context, id: &str, close_game: bool, launch_league: bool) {
         if !close_game && riot::game_running() {
-            self.confirm_switch = Some(id.to_string());
+            self.confirm_switch = Some((id.to_string(), launch_league));
             return;
         }
         let Some(acc) = self.vault.get_mut(id) else { return };
@@ -872,7 +874,6 @@ impl App {
         acc.last_used = Some(store::now());
         let account_id = acc.id.clone();
         let region = acc.region.clone();
-        let launch_league = self.settings.launch_league;
         let req = riot::LoginRequest {
             username: acc.username.clone(),
             password: acc.password.clone(),
@@ -2040,7 +2041,7 @@ impl eframe::App for App {
             });
 
         match card_action {
-            Some((id, CardAction::Login)) => self.start_login(&ctx, &id, false),
+            Some((id, CardAction::Login { league })) => self.start_login(&ctx, &id, false, league),
             Some((id, CardAction::Edit)) => {
                 if let Some(a) = self.vault.get(&id) {
                     self.form = Some(Form {
@@ -2103,7 +2104,8 @@ impl App {
 
 enum CardAction {
     None,
-    Login,
+    /// Log in; `league`: start League afterwards.
+    Login { league: bool },
     Edit,
     Delete,
     /// Start select mode with this card ticked.
@@ -2721,6 +2723,12 @@ fn account_card(
                     }
                     let (menu, _) = egui::containers::menu::MenuButton::from_button(glyph_button_base()).ui(ui, |ui| {
                         ui.set_min_width(160.0);
+                        // The other choice than the Play button (see "Start League after login").
+                        let other = if launch_league { "Log in without League" } else { "Log in and start League" };
+                        if ui.add_enabled(!busy, egui::Button::new(other)).on_hover_text("Also: Shift+click Play").clicked() {
+                            action = CardAction::Login { league: !launch_league };
+                        }
+                        ui.separator();
                         if ui.button("Edit…").clicked() {
                             action = CardAction::Edit;
                         }
@@ -2745,12 +2753,13 @@ fn account_card(
                     paint_glyph_button(ui, &menu, Glyph::Dots);
                     menu.on_hover_text("More");
                     let (label, tip) = if launch_league {
-                        ("Play", "Log in and start League")
+                        ("Play", "Log in and start League (Shift+click: log in only)")
                     } else {
-                        ("Login", "Log in to the Riot Client")
+                        ("Login", "Log in to the Riot Client (Shift+click: also start League)")
                     };
                     if tinted_button(ui, Glyph::Play, label, !busy, hovered).on_hover_text(tip).clicked() {
-                        action = CardAction::Login;
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        action = CardAction::Login { league: launch_league != shift };
                     }
 
                     // Stats-site buttons, left of Play, in settings order.
@@ -4046,7 +4055,7 @@ impl App {
     }
 
     fn switch_window(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.confirm_switch.clone() else { return };
+        let Some((id, league)) = self.confirm_switch.clone() else { return };
         let name = self.vault.get(&id).map(|a| a.display_name().to_string()).unwrap_or_default();
         let mut decision = None;
         dialog(ctx, "Game running", Vec2::new(360.0, 0.0)).show(ctx, |ui| {
@@ -4078,7 +4087,7 @@ impl App {
         match decision {
             Some(true) => {
                 self.confirm_switch = None;
-                self.start_login(ctx, &id, true);
+                self.start_login(ctx, &id, true, league);
             }
             Some(false) => self.confirm_switch = None,
             None => {}
