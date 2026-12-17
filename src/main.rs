@@ -320,8 +320,8 @@ struct App {
     /// The accounts deleted last, for a few seconds, so the delete can be undone.
     undo: Option<Undo>,
     /// A game is running: ask before closing it to switch to this account.
-    /// Account to switch to once the user agrees to close the game, and whether to start League.
-    confirm_switch: Option<(String, bool)>,
+    /// Account to switch to once the user agrees to close the game, and the game to start.
+    confirm_switch: Option<(String, Option<riot::Game>)>,
     reunlock: Option<Reunlock>,
     ranks: Arc<Mutex<RankShared>>,
     /// Riot Client and League state, kept current by a background thread.
@@ -330,6 +330,8 @@ struct App {
     auto_refreshed: bool,
     /// Cached so the keyring is not read every frame.
     has_riot_key: bool,
+    /// Riot games installed on this PC, for the Play choice and the card menu.
+    riot_games: Vec<riot::Game>,
     icons: icons::Icons,
     /// Bumped per login, so an older login's rank lookup knows it is stale.
     login_gen: Arc<AtomicU64>,
@@ -386,6 +388,7 @@ impl App {
             watch: start_client_watch(cc.egui_ctx.clone()),
             auto_refreshed: false,
             has_riot_key: store::riot_api_key().is_some(),
+            riot_games: riot::installed_games(),
             icons: icons::Icons::new(store::data_dir().join("icons")),
             login_gen: Arc::new(AtomicU64::new(0)),
             hide_after_login: Arc::new(AtomicBool::new(false)),
@@ -682,7 +685,7 @@ impl App {
         if matches!(self.status(), Status::Busy(_)) {
             return;
         }
-        self.start_login(ctx, &id, false, self.settings.launch_league);
+        self.start_login(ctx, &id, false, self.settings.play().game());
         if self.confirm_switch.is_some() {
             self.show_window(ctx);
         }
@@ -860,11 +863,11 @@ impl App {
 
     // ---------- accounts ----------
 
-    /// `close_game`: the user agreed to close a running game. `launch_league`: start League
-    /// after the login (the setting, or the other choice from the card menu).
-    fn start_login(&mut self, ctx: &egui::Context, id: &str, close_game: bool, launch_league: bool) {
+    /// `close_game`: the user agreed to close a running game. `launch`: the game to start after
+    /// the login (the Play setting, or a choice from the card menu); None: Riot Client only.
+    fn start_login(&mut self, ctx: &egui::Context, id: &str, close_game: bool, launch: Option<riot::Game>) {
         if !close_game && riot::game_running() {
-            self.confirm_switch = Some((id.to_string(), launch_league));
+            self.confirm_switch = Some((id.to_string(), launch));
             return;
         }
         let Some(acc) = self.vault.get_mut(id) else { return };
@@ -878,12 +881,13 @@ impl App {
             username: acc.username.clone(),
             password: acc.password.clone(),
             client_path: self.settings.riot_client_path.clone(),
-            launch_league,
+            launch,
             close_game,
         };
         let close_after = self.settings.close_after_login;
         let close_riot = self.settings.close_riot_client;
-        let quit_riot = close_riot && self.settings.quit_riot_client;
+        // Shutting the client down waits for the League client: League only.
+        let quit_riot = close_riot && self.settings.quit_riot_client && launch == Some(riot::Game::League);
         self.persist();
 
         let status = self.status.clone();
@@ -918,20 +922,17 @@ impl App {
                 Ok(()) => {
                     // The status bar's League indicator shows the account once it is signed in.
                     set(Status::Idle);
-                    if close_riot {
+                    // Without a game the Riot Client is what the user wants to use: keep it open
+                    // (it also quits when its window closes with no game running).
+                    if let (true, Some(game)) = (close_riot, launch) {
                         let login_gen = login_gen.clone();
                         std::thread::spawn(move || {
                             let current = || login_gen.load(Ordering::SeqCst) == my_gen;
-                            if !launch_league {
-                                // Without League there is nothing to wait for.
-                                riot::close_riot_window();
-                                return;
-                            }
-                            // The window can go to the tray as soon as League starts.
+                            // The window can go to the tray as soon as the game starts.
                             let start = std::time::Instant::now();
-                            while !riot::running_now().league {
+                            while !riot::game_started(game) {
                                 if !current() || start.elapsed() > Duration::from_secs(180) {
-                                    return; // a newer login owns the client, or League never came
+                                    return; // a newer login owns the client, or the game never came
                                 }
                                 std::thread::sleep(Duration::from_millis(500));
                             }
@@ -947,7 +948,7 @@ impl App {
                             }
                         });
                     }
-                    if launch_league {
+                    if launch == Some(riot::Game::League) {
                         // Read rank and Riot ID from the League client once it is up.
                         let current = || login_gen.load(Ordering::SeqCst) == my_gen;
                         let res = rank::from_client(Duration::from_secs(180), store::now(), current);
@@ -1982,7 +1983,8 @@ impl eframe::App for App {
                                             ui,
                                             acc,
                                             busy,
-                                            self.settings.launch_league,
+                                            self.settings.play().game(),
+                                            &self.riot_games,
                                             self.settings.show_mmr,
                                             self.settings.show_champions,
                                             &self.settings.links,
@@ -2041,7 +2043,7 @@ impl eframe::App for App {
             });
 
         match card_action {
-            Some((id, CardAction::Login { league })) => self.start_login(&ctx, &id, false, league),
+            Some((id, CardAction::Login(game))) => self.start_login(&ctx, &id, false, game),
             Some((id, CardAction::Edit)) => {
                 if let Some(a) = self.vault.get(&id) {
                     self.form = Some(Form {
@@ -2104,8 +2106,8 @@ impl App {
 
 enum CardAction {
     None,
-    /// Log in; `league`: start League afterwards.
-    Login { league: bool },
+    /// Log in, then start this game (None: leave the Riot Client open).
+    Login(Option<riot::Game>),
     Edit,
     Delete,
     /// Start select mode with this card ticked.
@@ -2547,7 +2549,8 @@ fn account_card(
     ui: &mut egui::Ui,
     acc: &VaultAccount,
     busy: bool,
-    launch_league: bool,
+    play: Option<riot::Game>,
+    games: &[riot::Game],
     show_mmr: bool,
     show_champions: bool,
     links: &links::LinkSettings,
@@ -2723,10 +2726,17 @@ fn account_card(
                     }
                     let (menu, _) = egui::containers::menu::MenuButton::from_button(glyph_button_base()).ui(ui, |ui| {
                         ui.set_min_width(160.0);
-                        // The other choice than the Play button (see "Start League after login").
-                        let other = if launch_league { "Log in without League" } else { "Log in and start League" };
-                        if ui.add_enabled(!busy, egui::Button::new(other)).on_hover_text("Also: Shift+click Play").clicked() {
-                            action = CardAction::Login { league: !launch_league };
+                        // The choices other than the Play button's (see "Play starts" in the settings).
+                        if play.is_some() {
+                            let b = ui.add_enabled(!busy, egui::Button::new("Log in to the Riot Client only"));
+                            if b.on_hover_text("Leaves the Riot Client open. Also: Shift+click Play").clicked() {
+                                action = CardAction::Login(None);
+                            }
+                        }
+                        for &game in games.iter().filter(|g| Some(**g) != play) {
+                            if ui.add_enabled(!busy, egui::Button::new(format!("Log in and start {}", game.name()))).clicked() {
+                                action = CardAction::Login(Some(game));
+                            }
                         }
                         ui.separator();
                         if ui.button("Edit…").clicked() {
@@ -2752,14 +2762,13 @@ fn account_card(
                     });
                     paint_glyph_button(ui, &menu, Glyph::Dots);
                     menu.on_hover_text("More");
-                    let (label, tip) = if launch_league {
-                        ("Play", "Log in and start League (Shift+click: log in only)")
-                    } else {
-                        ("Login", "Log in to the Riot Client (Shift+click: also start League)")
+                    let (label, tip) = match play {
+                        Some(game) => ("Play", format!("Log in and start {} (Shift+click: Riot Client only)", game.name())),
+                        None => ("Login", "Log in to the Riot Client".to_string()),
                     };
                     if tinted_button(ui, Glyph::Play, label, !busy, hovered).on_hover_text(tip).clicked() {
                         let shift = ui.input(|i| i.modifiers.shift);
-                        action = CardAction::Login { league: launch_league != shift };
+                        action = CardAction::Login(if shift { None } else { play });
                     }
 
                     // Stats-site buttons, left of Play, in settings order.
@@ -3299,6 +3308,7 @@ impl App {
         let has_riot_key = self.has_riot_key;
         let has_tray = self.tray.is_some();
         let mut autostart = self.autostart;
+        let riot_games = self.riot_games.clone();
         let s = &mut self.settings;
         let su = &mut self.settings_ui;
 
@@ -3333,11 +3343,34 @@ impl App {
                         .add(text_input(&mut s.riot_client_path).hint_text(r"C:\Riot Games\Riot Client\RiotClientServices.exe"))
                         .changed();
                     ui.add_space(4.0);
-                    changed |= ui.checkbox(&mut s.launch_league, "Start League after login").changed();
+                    field_label(ui, "Play starts");
+                    let mut play = s.play();
+                    let play_name = |p: store::Launch| match p {
+                        store::Launch::Game(g) => g.name(),
+                        store::Launch::RiotClient => "Nothing (Riot Client only)",
+                    };
+                    // Installed games, and the current choice even if it is no longer installed.
+                    let mut choices: Vec<store::Launch> = riot_games.iter().map(|g| store::Launch::Game(*g)).collect();
+                    if !choices.contains(&play) && play != store::Launch::RiotClient {
+                        choices.push(play);
+                    }
+                    choices.push(store::Launch::RiotClient);
+                    egui::ComboBox::from_id_salt("play_starts")
+                        .width(ui.available_width())
+                        .selected_text(play_name(play))
+                        .show_ui(ui, |ui| {
+                            for c in choices {
+                                changed |= ui.selectable_value(&mut play, c, play_name(c)).changed();
+                            }
+                        })
+                        .response
+                        .on_hover_text("What Play does after the login. The card menu (⋯) has the other choices.");
+                    s.play = Some(play);
+                    ui.add_space(4.0);
                     changed |= ui.checkbox(&mut s.close_after_login, "Close Warded to tray after login").changed();
                     changed |= ui
                         .checkbox(&mut s.close_riot_client, "Close the Riot Client to its tray after login")
-                        .on_hover_text("As soon as League starts (or right after login, without League).")
+                        .on_hover_text("As soon as the game starts. Logins to the Riot Client only leave it open.")
                         .changed();
                     if s.close_riot_client {
                         ui.indent("quit_riot", |ui| {
@@ -4055,7 +4088,7 @@ impl App {
     }
 
     fn switch_window(&mut self, ctx: &egui::Context) {
-        let Some((id, league)) = self.confirm_switch.clone() else { return };
+        let Some((id, game)) = self.confirm_switch.clone() else { return };
         let name = self.vault.get(&id).map(|a| a.display_name().to_string()).unwrap_or_default();
         let mut decision = None;
         dialog(ctx, "Game running", Vec2::new(360.0, 0.0)).show(ctx, |ui| {
@@ -4087,7 +4120,7 @@ impl App {
         match decision {
             Some(true) => {
                 self.confirm_switch = None;
-                self.start_login(ctx, &id, true, league);
+                self.start_login(ctx, &id, true, game);
             }
             Some(false) => self.confirm_switch = None,
             None => {}

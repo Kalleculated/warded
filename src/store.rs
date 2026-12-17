@@ -40,12 +40,34 @@ impl SortBy {
         }
     }
 }
+
+/// What the Play button does after the login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Launch {
+    /// Log in and leave the Riot Client open.
+    RiotClient,
+    Game(crate::riot::Game),
+}
+
+impl Launch {
+    pub fn game(self) -> Option<crate::riot::Game> {
+        match self {
+            Launch::RiotClient => None,
+            Launch::Game(g) => Some(g),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Optional override for RiotClientServices.exe
     pub riot_client_path: String,
-    /// Start League automatically after login
+    /// What Play does after the login. None in files from before v0.3.11: see `play()`.
+    pub play: Option<Launch>,
+    /// Before v0.3.11: start League after the login (read from old files only).
+    #[serde(skip_serializing)]
     pub launch_league: bool,
     /// Hide Warded in the tray (or close it, without a tray) after a successful login
     pub close_after_login: bool,
@@ -94,10 +116,18 @@ pub struct SeasonDates {
     pub next_start: u64,
 }
 
+impl Settings {
+    /// What Play does; older files only say whether League starts.
+    pub fn play(&self) -> Launch {
+        self.play.unwrap_or(if self.launch_league { Launch::Game(crate::riot::Game::League) } else { Launch::RiotClient })
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             riot_client_path: String::new(),
+            play: None,
             launch_league: true,
             close_after_login: false,
             close_riot_client: false,
@@ -177,17 +207,22 @@ impl Settings {
     /// settings.json, falling back to the settings block of a legacy accounts.json.
     pub fn load(dir: &Path) -> Self {
         let read = |p: PathBuf| fs::read_to_string(p).ok();
-        if let Some(s) = read(settings_file(dir)) {
-            return serde_json::from_str(&s).unwrap_or_default();
-        }
-        read(legacy_file(dir))
-            .and_then(|s| serde_json::from_str::<LegacyData>(&s).ok())
-            .map(|d| d.settings)
-            .unwrap_or_default()
+        let mut s: Self = match read(settings_file(dir)) {
+            Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+            None => read(legacy_file(dir))
+                .and_then(|s| serde_json::from_str::<LegacyData>(&s).ok())
+                .map(|d| d.settings)
+                .unwrap_or_default(),
+        };
+        // Older files only have `launch_league`, which is no longer written.
+        s.play = Some(s.play());
+        s
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
-        vault::write_file(&settings_file(dir), serde_json::to_string_pretty(self)?.as_bytes())
+        // `launch_league` is not written, so keep its choice in `play`.
+        let s = Settings { play: Some(self.play()), ..self.clone() };
+        vault::write_file(&settings_file(dir), serde_json::to_string_pretty(&s)?.as_bytes())
     }
 }
 
@@ -414,7 +449,7 @@ mod tests {
         assert!(dir.join("accounts.json.migrated").exists());
         let s = Settings::load(&dir);
         assert_eq!(s.riot_client_path, r"C:\x.exe");
-        assert!(s.close_after_login && !s.launch_league);
+        assert!(s.close_after_login && s.play() == Launch::RiotClient);
         fs::remove_dir_all(dir).ok();
     }
 
@@ -422,13 +457,21 @@ mod tests {
     fn settings_load_from_legacy_then_own_file() {
         let dir = temp_dir("settings");
         fs::write(legacy_file(&dir), r#"{"accounts":[],"settings":{"login_delay_secs":7.0,"launch_league":false}}"#).unwrap();
-        assert!(!Settings::load(&dir).launch_league);
+        assert_eq!(Settings::load(&dir).play(), Launch::RiotClient);
         let mut s = Settings::default();
         s.sync.repo = "me/vault".into();
         s.save(&dir).unwrap();
         let s = Settings::load(&dir);
         assert_eq!(s.sync.repo, "me/vault");
-        assert!(s.launch_league);
+        assert_eq!(s.play(), Launch::Game(crate::riot::Game::League));
+        // An old "no League" choice survives saving in the new format.
+        fs::write(settings_file(&dir), r#"{"launch_league":false}"#).unwrap();
+        Settings::load(&dir).save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).play(), Launch::RiotClient);
+        let mut s = Settings::load(&dir);
+        s.play = Some(Launch::Game(crate::riot::Game::Valorant));
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).play(), Launch::Game(crate::riot::Game::Valorant));
         fs::remove_dir_all(dir).ok();
     }
 }

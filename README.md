@@ -75,8 +75,8 @@ the token.
 
 ### 3. Optional: Riot API key for rank refresh
 
-Without a key, rank, LP and level update each time you log in with "Start League after login"
-turned on. With a key, the refresh button in the header updates every account that has a Riot ID.
+Without a key, rank, LP and level update each time you log in and League
+starts. With a key, the refresh button in the header updates every account that has a Riot ID.
 While it runs, the button turns into a ring that fills as accounts finish; hover over it to see
 which account it's on. Warded also refreshes on start if the last refresh is more than 30 minutes old.
 
@@ -120,7 +120,7 @@ The binary is `target\release\warded.exe`.
      This doesn't need the Riot window to have focus, so you can keep working in another window.
      If UI Automation can't fill the form, Warded focuses the window and types the username, Tab,
      the password and Enter.
-  4. League starts afterwards. You can turn that off in Settings.
+  4. The game chosen under "Play starts" in Settings starts afterwards (League by default).
 
   If the Riot Client closes right after starting, or its window doesn't open within 45 seconds,
   Warded restarts it once. If that fails too, it stops and shows an error.
@@ -129,16 +129,20 @@ The binary is `target\release\warded.exe`.
   logins for a while), a ban, another error from Riot, or a request for a 2FA code. While Riot
   waits for the code you can start another account. Closing the Riot Client or pressing Back stops
   the wait.
-- With "Start League after login" on, Warded asks the Riot Client to start League once the login
-  has worked. This covers the case where the client only opens the League page. If League or
-  Vanguard is updating (the client shows "Updating" instead of Play), Warded waits until that is done
-  and then starts League.
-- For a single login, the card's ⋯ menu has the other choice: "Log in without League" (or "Log in
-  and start League" when the setting is off). Shift+click on Play does the same.
-- **Close the Riot Client to its tray after login** (off by default): as soon as League starts,
-  Warded closes the Riot Client's window. The client keeps running in its tray. Without "Start
-  League after login" it closes the window right after the login.
-  - **Shut it down completely once League has loaded** (shown when the setting above is on):
+- **Play starts** (Settings) picks what Play does after the login: League of Legends, Teamfight
+  Tactics, VALORANT, Legends of Runeterra or 2XKO, or "Nothing (Riot Client only)". Only the games
+  installed on this PC are listed. With "Nothing" the button says Login.
+- Warded asks the Riot Client to start the game once the login has worked. This covers the case
+  where the client only opens the game's page. If the game or Vanguard is updating (the client shows
+  "Updating" instead of Play), Warded waits until that is done and then starts the game.
+- For a single login, the card's ⋯ menu has the other choices: "Log in to the Riot Client only" and
+  "Log in and start …" for each other installed game. Shift+click on Play logs in to the Riot Client
+  only.
+- **Close the Riot Client to its tray after login** (off by default): as soon as the game starts,
+  Warded closes the Riot Client's window. The client keeps running in its tray. A login to the
+  Riot Client only leaves the window open (the client would quit with it).
+  - **Shut it down completely once League has loaded** (shown when the setting above is on;
+    League only):
     Warded ends RiotClientServices.exe and its window processes once the League client has
     finished loading (its local API reports the login done and play available). Closing it
     earlier breaks the League login. This frees memory, but the next login or game launch has
@@ -151,7 +155,7 @@ The binary is `target\release\warded.exe`.
 
 ## Ranks
 
-- Accounts are listed by Riot ID (Name#TAG). With "Start League after login" on, Warded reads the
+- Accounts are listed by Riot ID (Name#TAG). When League starts after login, Warded reads the
   rank (Solo/Duo and Flex), LP, wins and losses, win rate and level from the League client after
   each login. It also fills in the Riot ID.
 - Each card shows the summoner icon with the account level, then the #TAG, server, rank crest, LP
@@ -160,15 +164,14 @@ The binary is `target\release\warded.exe`.
   `%APPDATA%\LolAccountLauncher\config\icons`.
 - **Recent form**: dots after the LP show the last 5 Solo/Duo games, oldest on the left. Green is a
   win, red a loss, gray a remake. The card's details list each game. The games come from the League
-  client at each login (with "Start League after login" on) and from the Riot API on each refresh.
+  client at each login (when League starts after login) and from the Riot API on each refresh.
   A refresh costs one request per account plus one per game Warded hasn't seen yet.
-- **Decay warning** (Diamond and above, Solo/Duo only): at each login with "Start League after
-  login" on, the League client reports how many days are banked before LP starts to decay. With 7
+- **Decay warning** (Diamond and above, Solo/Duo only): at each login that starts League, the League client reports how many days are banked before LP starts to decay. With 7
   or fewer days left, the card shows "Decay in Nd". It turns red at 3 days and reads "Decaying" at
   0. The card's details always show the banked days. When the Riot API finds a newer Solo/Duo
   game, Warded adds that game's days: 7 in Diamond (up to 28), 1 in Master and above (up to 14).
   For lower tiers the details say that the rank can't decay.
-- **Season countdown**: at each login with "Start League after login" on, the League client also
+- **Season countdown**: at each login that starts League, the League client also
   reports when the ranked season ends on that account's server. The status bar then shows
   "Ranked season ends in N days". It turns orange in the last week and red on the last day. Hover
   over it for the exact time per server and when the next season starts.
@@ -225,7 +228,7 @@ estimate off, use Settings → Riot API key → **Estimate MMR from the last ran
 - The list shows champions with a combined level of 7 or higher by default. Pick
   another level, or **Mastery: all**, from the menu next to the search; the choice is remembered.
   Game-mode copies of champions (like the ones in Swarm) aren't counted as champions of their own.
-- Mastery is read from the League client at each login (with "Start League after login" on) and
+- Mastery is read from the League client at each login (when League starts after login) and
   from the Riot API on each refresh, which costs one extra request per account. Champion names and
   icons come from CommunityDragon; the name list is cached and refreshed every 3 days.
 

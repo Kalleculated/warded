@@ -10,9 +10,102 @@ pub struct LoginRequest {
     pub username: String,
     pub password: String,
     pub client_path: String,
-    pub launch_league: bool,
+    /// Start this game after the login; None leaves the Riot Client open.
+    pub launch: Option<Game>,
     /// Also close a running game (League of Legends.exe).
     pub close_game: bool,
+}
+
+/// A Riot game the Riot Client can start after the login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Game {
+    League,
+    Tft,
+    Valorant,
+    Runeterra,
+    TwoXko,
+}
+
+impl Game {
+    pub const ALL: [Game; 5] = [Game::League, Game::Tft, Game::Valorant, Game::Runeterra, Game::TwoXko];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Game::League => "League of Legends",
+            Game::Tft => "Teamfight Tactics",
+            Game::Valorant => "VALORANT",
+            Game::Runeterra => "Legends of Runeterra",
+            Game::TwoXko => "2XKO",
+        }
+    }
+
+    /// Short name for status messages.
+    pub fn short(self) -> &'static str {
+        match self {
+            Game::League => "League",
+            Game::Tft => "TFT",
+            Game::Valorant => "VALORANT",
+            Game::Runeterra => "Runeterra",
+            Game::TwoXko => "2XKO",
+        }
+    }
+
+    /// The Riot Client's product id.
+    pub fn product(self) -> &'static str {
+        match self {
+            Game::League => "league_of_legends",
+            Game::Tft => "teamfighttactics",
+            Game::Valorant => "valorant",
+            Game::Runeterra => "bacon",
+            Game::TwoXko => "lion",
+        }
+    }
+
+    /// Processes that show the game (or its client) has started. Empty where unknown: then
+    /// only the Riot Client's product sessions tell.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn processes(self) -> &'static [&'static str] {
+        match self {
+            Game::League => &["LeagueClient.exe", "LeagueClientUx.exe"],
+            Game::Tft => &["TFTClient.exe"],
+            Game::Valorant => &["VALORANT.exe", "VALORANT-Win64-Shipping.exe"],
+            Game::Runeterra => &["LoR.exe"],
+            Game::TwoXko => &[],
+        }
+    }
+}
+
+/// The Riot games installed on this PC, in `Game::ALL` order. The Riot Client keeps a
+/// `<product>.live.product_settings.yaml` with the install folder for each installed game.
+pub fn installed_games() -> Vec<Game> {
+    let Some(data) = std::env::var_os("ProgramData") else { return vec![Game::League] };
+    let meta = std::path::PathBuf::from(data).join(r"Riot Games\Metadata");
+    Game::ALL
+        .into_iter()
+        .filter(|g| {
+            let p = g.product();
+            std::fs::read_to_string(meta.join(format!("{p}.live")).join(format!("{p}.live.product_settings.yaml")))
+                .ok()
+                .and_then(|s| install_path(&s))
+                .is_some_and(|dir| std::path::Path::new(&dir).is_dir())
+        })
+        .collect()
+}
+
+/// `product_install_full_path` from a product_settings.yaml.
+fn install_path(yaml: &str) -> Option<String> {
+    yaml.lines()
+        .find_map(|l| l.strip_prefix("product_install_full_path:"))
+        .map(|v| v.trim().trim_matches('"').to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Whether the game is starting or running: a Riot Client product session for it, from
+/// `/product-session/v1/external-sessions`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn has_session(v: &serde_json::Value, game: Game) -> bool {
+    v.as_object().is_some_and(|m| m.values().any(|s| s["productId"].as_str() == Some(game.product())))
 }
 
 /// Progress shown while logging in.
@@ -111,6 +204,25 @@ mod tests {
     }
 
     #[test]
+    fn install_paths() {
+        let yaml = "patching_policy: \"manual\"\nproduct_install_full_path: \"D:/Games/Riot Games/VALORANT/live\"\nproduct_install_root: \"D:/Games\"\n";
+        assert_eq!(install_path(yaml).as_deref(), Some("D:/Games/Riot Games/VALORANT/live"));
+        assert_eq!(install_path("product_install_full_path: \"\"\n"), None);
+        assert_eq!(install_path("locale: \"en_US\"\n"), None);
+    }
+
+    #[test]
+    fn product_sessions() {
+        let v = json!({
+            "host_app": {"productId": "riot_client", "patchlineFullName": "riot_client"},
+            "abc": {"productId": "valorant", "patchlineFullName": "valorant.live", "phase": "Gameplay"}
+        });
+        assert!(has_session(&v, Game::Valorant));
+        assert!(!has_session(&v, Game::League));
+        assert!(!has_session(&json!({}), Game::League));
+    }
+
+    #[test]
     fn auth_states() {
         assert_eq!(auth_state(&json!({"type": "auth", "error": ""})), AuthState::Pending);
         assert_eq!(auth_state(&json!({"type": "success", "error": ""})), AuthState::Success);
@@ -138,7 +250,7 @@ mod tests {
             username: "dummyuser131".into(),
             password: "dummypass131".into(),
             client_path: String::new(),
-            launch_league: false,
+            launch: None,
             close_game: false,
         };
         let err = login(req, |p| { let (Progress::Step(s) | Progress::User(s)) = p; println!("status: {s}") }).expect_err("dummy login must fail");
@@ -195,12 +307,17 @@ pub fn close_riot_window() -> bool {
 #[cfg(not(windows))]
 pub fn shut_down_riot_client() {}
 
+#[cfg(not(windows))]
+pub fn game_started(_game: Game) -> bool {
+    false
+}
+
 #[cfg(windows)]
-pub use win::{close_riot_window, game_running, league_dir, login, running_now, shut_down_riot_client};
+pub use win::{close_riot_window, game_running, game_started, league_dir, login, running_now, shut_down_riot_client};
 
 #[cfg(windows)]
 mod win {
-    use super::{LoginRequest, PatchState};
+    use super::{Game, LoginRequest, PatchState};
     use anyhow::{Context, Result, bail};
     use enigo::{Button, Direction, Enigo, Key, Keyboard, Mouse};
     use std::{
@@ -291,8 +408,8 @@ mod win {
         let mut attempt = 1;
         let hwnd = loop {
             let mut cmd = Command::new(&exe);
-            if req.launch_league {
-                cmd.args(["--launch-product=league_of_legends", "--launch-patchline=live"]);
+            if let Some(game) = req.launch {
+                cmd.args([format!("--launch-product={}", game.product()), "--launch-patchline=live".into()]);
             }
             cmd.spawn().with_context(|| format!("could not start {}", exe.display()))?;
 
@@ -325,7 +442,7 @@ mod win {
         match outcome {
             crate::uia::Outcome::Submitted => {
                 step(&mut log, "Waiting for Riot to accept the login…");
-                return finish(&mut log, &status, req.launch_league);
+                return finish(&mut log, &status, req.launch);
             }
             crate::uia::Outcome::NotSubmitted(e) => log.line(format!("uia failed, typing instead: {e:#}")),
         }
@@ -344,7 +461,7 @@ mod win {
         type_credentials(&mut enigo, &req.username, &req.password)?;
         log.line("typed credentials".into());
         step(&mut log, "Waiting for Riot to accept the login…");
-        finish(&mut log, &status, req.launch_league)
+        finish(&mut log, &status, req.launch)
     }
 
     /// Base URL and auth header of the Riot Client's local API (port and password from its
@@ -373,17 +490,18 @@ mod win {
         Ok(resp.status().as_u16())
     }
 
-    /// Waits for Riot's answer and, once logged in, makes sure League starts: the
-    /// `--launch-product` flag alone leaves the client on the League page without pressing Play.
-    fn finish(log: &mut Log, status: &dyn Fn(super::Progress), launch_league: bool) -> Result<()> {
+    /// Waits for Riot's answer and, once logged in, makes sure the game starts: the
+    /// `--launch-product` flag alone leaves the client on the game's page without pressing Play.
+    fn finish(log: &mut Log, status: &dyn Fn(super::Progress), launch: Option<Game>) -> Result<()> {
         wait_for_result(log, status)?;
-        if !launch_league {
+        let Some(game) = launch else {
             return Ok(());
-        }
-        status(super::Progress::Step("Starting League…"));
-        let league = ["LeagueClient.exe", "LeagueClientUx.exe"];
+        };
+        let starting = format!("Starting {}…", game.short());
+        status(super::Progress::Step(&starting));
+        let launch_path = format!("/product-launcher/v1/products/{}/patchlines/live", game.product());
         let agent = crate::rank::agent(true);
-        // The launch flag only opens the League page, so ask for the start right away.
+        // The launch flag only opens the game's page, so ask for the start right away.
         // The client may still be setting up after the login; retry for a while.
         let mut start = Instant::now();
         let mut update_since: Option<Instant> = None;
@@ -391,17 +509,17 @@ mod win {
         let mut accepted = false;
         let mut last_state = None;
         loop {
-            if running(&league) {
-                log.line("league running".into());
+            if started(&agent, game) {
+                log.line(format!("{} running", game.product()));
                 return Ok(());
             }
-            let state = league_patch_state(&agent);
+            let state = patch_state(&agent, game);
             if state != last_state {
-                log.line(format!("league patch state: {state:?}"));
+                log.line(format!("{} patch state: {state:?}", game.product()));
                 last_state = state;
             }
             if state == Some(PatchState::RestartRequired) {
-                bail!("Riot needs a Windows restart before League can start");
+                bail!("Riot needs a Windows restart before {} can start", game.short());
             }
             let updating = matches!(state, Some(PatchState::Updating | PatchState::OutOfDate));
             if updating && update_since.is_none() {
@@ -418,7 +536,7 @@ mod win {
                     bail!("The update did not finish within 90 minutes");
                 }
             }
-            // Ask when nothing is updating. An outdated League that isn't being updated yet
+            // Ask when nothing is updating. An outdated game that isn't being updated yet
             // gets a request now and then too: that makes the client start the update.
             let pause = match state {
                 Some(PatchState::Updating) => None,
@@ -428,17 +546,17 @@ mod win {
             };
             let due = pause.is_some_and(|p| last_request.is_none_or(|t| t.elapsed() >= p));
             if due && !accepted {
-                let r = client_post(&agent, "/product-launcher/v1/products/league_of_legends/patchlines/live");
-                log.line(format!("launch league: {:?}", r.as_ref().map_err(|e| format!("{e:#}"))));
+                let r = client_post(&agent, &launch_path);
+                log.line(format!("launch {}: {:?}", game.product(), r.as_ref().map_err(|e| format!("{e:#}"))));
                 last_request = Some(Instant::now());
                 match r {
                     Ok(code) if (200..300).contains(&code) => {
                         accepted = true;
                         update_since = None;
                         start = Instant::now();
-                        status(super::Progress::Step("Starting League…"));
+                        status(super::Progress::Step(&starting));
                     }
-                    // Refused because League or Vanguard is updating; the state above can lag
+                    // Refused because the game or Vanguard is updating; the state above can lag
                     // behind this.
                     Ok(423 | 424) if update_since.is_none() => {
                         status(super::Progress::Step("Waiting for the update to finish…"));
@@ -448,26 +566,38 @@ mod win {
                     // Any other answer once the update is over: back to the normal retries.
                     _ if !updating && update_since.take().is_some() => {
                         start = Instant::now();
-                        status(super::Progress::Step("Starting League…"));
+                        status(super::Progress::Step(&starting));
                     }
                     _ => {}
                 }
             }
             if update_since.is_none() && start.elapsed() > Duration::from_secs(20) {
-                // League often starts a bit later on its own, so this is no error: the status
+                // The game often starts a bit later on its own, so this is no error: the status
                 // bar shows it once it runs.
-                log.line("league not running after 20s; done waiting".into());
+                log.line(format!("{} not running after 20s; done waiting", game.product()));
                 return Ok(());
             }
             sleep(Duration::from_millis(if update_since.is_some() { 1500 } else { 700 }));
         }
     }
 
-    /// Whether League can start, from the Riot Client's patcher. This is what its Play button
+    /// Whether the game can start, from the Riot Client's patcher. This is what its Play button
     /// shows, including Vanguard updates. None if the client doesn't say.
-    fn league_patch_state(agent: &ureq::Agent) -> Option<PatchState> {
-        let (code, v) = client_get(agent, "/patch-proxy/v2/patch-states/products/league_of_legends/patchlines/live").ok()?;
+    fn patch_state(agent: &ureq::Agent, game: Game) -> Option<PatchState> {
+        let path = format!("/patch-proxy/v2/patch-states/products/{}/patchlines/live", game.product());
+        let (code, v) = client_get(agent, &path).ok()?;
         if code == 200 { super::patch_state(&v) } else { None }
+    }
+
+    /// The game (or its client) is starting or running: by its processes, or by the Riot
+    /// Client's product session for it.
+    fn started(agent: &ureq::Agent, game: Game) -> bool {
+        running(game.processes())
+            || matches!(client_get(agent, "/product-session/v1/external-sessions"), Ok((200, v)) if super::has_session(&v, game))
+    }
+
+    pub fn game_started(game: Game) -> bool {
+        started(&crate::rank::agent(true), game)
     }
 
     /// After Sign in: waits for Riot's answer. A rejected login (wrong password, rate limit,
