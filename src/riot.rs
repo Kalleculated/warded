@@ -1,5 +1,5 @@
-//! Logs into the Riot Client on a clean login screen: a running client is signed out, as its
-//! own Sign Out button does; if that fails or none runs, the client is restarted. The login
+//! Logs into the Riot Client on a clean login screen: the client is restarted, or with
+//! `sign_out_switch` a running one is signed out, as its own Sign Out button does. The login
 //! form is then filled through UI Automation (no focus needed; see uia.rs). Typing the
 //! credentials into the focused window is the fallback. Riot's local login API is
 //! captcha-protected.
@@ -16,6 +16,8 @@ pub struct LoginRequest {
     pub launch: Option<Game>,
     /// Also close a running game (League of Legends.exe).
     pub close_game: bool,
+    /// Sign a running Riot Client out instead of closing and restarting it (faster, less reliable).
+    pub sign_out_switch: bool,
 }
 
 /// A Riot game the Riot Client can start after the login.
@@ -254,6 +256,7 @@ mod tests {
             client_path: String::new(),
             launch: None,
             close_game: false,
+            sign_out_switch: false,
         };
         let err = login(req, |p| { let (Progress::Step(s) | Progress::User(s)) = p; println!("status: {s}") }).expect_err("dummy login must fail");
         println!("error: {err:#}");
@@ -371,8 +374,8 @@ mod win {
             log.line(msg.to_string());
         };
 
-        // A running Riot Client is signed out in place, which is faster than a restart.
-        if running(&["RiotClientServices.exe"]) {
+        // Opt-in: sign a running Riot Client out in place, faster than a restart but less reliable.
+        if running(&["RiotClientServices.exe"]) && req.sign_out_switch {
             match switch_in_place(&req, &mut log, &status) {
                 Ok(()) => {
                     step(&mut log, "Waiting for Riot to accept the login…");

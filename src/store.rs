@@ -71,6 +71,8 @@ pub struct Settings {
     pub launch_league: bool,
     /// Hide Warded in the tray (or close it, without a tray) after a successful login
     pub close_after_login: bool,
+    /// Switch accounts by signing a running Riot Client out instead of restarting it.
+    pub fast_switch: bool,
     /// Once League starts, close the Riot Client's window (it stays in the tray).
     pub close_riot_client: bool,
     /// With `close_riot_client`: once League is up, end RiotClientServices.exe entirely.
@@ -130,6 +132,7 @@ impl Default for Settings {
             play: None,
             launch_league: true,
             close_after_login: false,
+            fast_switch: false,
             close_riot_client: false,
             quit_riot_client: false,
             check_updates: true,

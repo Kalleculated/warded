@@ -883,6 +883,7 @@ impl App {
             client_path: self.settings.riot_client_path.clone(),
             launch,
             close_game,
+            sign_out_switch: self.settings.fast_switch,
         };
         let close_after = self.settings.close_after_login;
         let close_riot = self.settings.close_riot_client;
@@ -3368,6 +3369,14 @@ impl App {
                     s.play = Some(play);
                     ui.add_space(4.0);
                     changed |= ui.checkbox(&mut s.close_after_login, "Close Warded to tray after login").changed();
+                    changed |= ui
+                        .checkbox(&mut s.fast_switch, "Faster account switching (sign out instead of restarting)")
+                        .on_hover_text(
+                            "Signs a running Riot Client out instead of closing and restarting it, which \
+                             saves about 10 seconds. Can cause glitches such as League showing an unknown \
+                             player; turn it off if that happens.",
+                        )
+                        .changed();
                     changed |= ui
                         .checkbox(&mut s.close_riot_client, "Close the Riot Client to its tray after login")
                         .on_hover_text("As soon as the game starts. Logins to the Riot Client only leave it open.")
